@@ -2575,37 +2575,80 @@ async function uploadPracticeResume() {
 // Format practice response with proper paragraph breaks and styling
 function formatPracticeResponse(text) {
   if (!text) return '';
-  
-  // Split by periods followed by space and capital letter (sentence boundaries)
-  // Also split by newlines
-  let formatted = text
-    // Replace multiple newlines with paragraph breaks
-    .replace(/\n\n+/g, '</p><p style="margin: 12px 0;">')
-    // Replace single newlines with line breaks
-    .replace(/\n/g, '<br>')
-    // Add space after periods followed by capital letters (sentence breaks)
-    .replace(/\. ([A-Z])/g, '.</p><p style="margin: 12px 0;">$1')
-    // Handle questions followed by answers
-    .replace(/\? ([A-Z])/g, '?</p><p style="margin: 12px 0;">$1')
-    // Handle exclamations
-    .replace(/! ([A-Z])/g, '!</p><p style="margin: 12px 0;">$1');
-  
-  // Wrap in paragraph if not already wrapped
-  if (!formatted.startsWith('<p')) {
-    formatted = '<p style="margin: 12px 0;">' + formatted;
+
+  // Normalize newlines and unescape common escaped sequences (e.g. literal "\\n" coming from some APIs)
+  // Convert CRLF -> LF
+  text = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  // Convert literal backslash-n sequences (two characters '\\' + 'n') into real newlines
+  text = text.replace(/\\n/g, '\n').replace(/\\r/g, '\n').replace(/\\t/g, '\t');
+
+  // Helper to escape HTML
+  function escapeHtml(s) {
+    return s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
-  if (!formatted.endsWith('</p>')) {
-    formatted = formatted + '</p>';
+
+  // Split text into segments: text and fenced code blocks
+  const segments = [];
+  const codeFence = /```(\w+)?\n([\s\S]*?)```/g;
+  let lastIndex = 0;
+  let m;
+  while ((m = codeFence.exec(text)) !== null) {
+    if (m.index > lastIndex) {
+      segments.push({ type: 'text', content: text.slice(lastIndex, m.index) });
+    }
+    segments.push({ type: 'code', lang: m[1] || '', content: m[2] });
+    lastIndex = m.index + m[0].length;
   }
-  
-  // Bold important phrases
-  formatted = formatted
+  if (lastIndex < text.length) {
+    segments.push({ type: 'text', content: text.slice(lastIndex) });
+  }
+
+  // Render segments: text -> paragraphs and line breaks, code -> pre/code block
+  const rendered = segments.map(seg => {
+    if (seg.type === 'code') {
+      const lang = escapeHtml(seg.lang || '');
+      const code = escapeHtml(seg.content || '');
+      return `<pre><code class="lang-${lang}">${code}</code></pre>`;
+    }
+
+    // For text segments: collapse 3+ newlines to two, then split into paragraphs
+    let t = seg.content.replace(/\n{3,}/g, '\n\n').trim();
+    if (!t) return '';
+
+    // If there are no double newlines, split into sentences and wrap each in a <p>
+    if (!t.includes('\n\n')) {
+      // Split at sentence-ending punctuation followed by space and capital letter
+      const sentences = t.split(/([.!?]) (?=[A-Z])/g);
+      let paras = [];
+      for (let i = 0; i < sentences.length; i += 2) {
+        let s = sentences[i];
+        if (i + 1 < sentences.length) s += sentences[i + 1];
+        s = escapeHtml(s.trim());
+        if (s) paras.push(`<p style="margin:12px 0;">${s}</p>`);
+      }
+      return paras.join('');
+    }
+    // Otherwise, use double newlines as paragraphs
+    const paragraphs = t.split(/\n\n/).map(p => {
+      const inner = escapeHtml(p).replace(/\n/g, '<br>');
+      return `<p style="margin:12px 0;">${inner}</p>`;
+    });
+    return paragraphs.join('');
+  }).join('');
+
+  // Post-processing: bold highlights (on rendered HTML string)
+  let formatted = rendered
     .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
     .replace(/experience:/gi, '<strong>Experience:</strong>')
     .replace(/skills:/gi, '<strong>Skills:</strong>')
     .replace(/projects:/gi, '<strong>Projects:</strong>')
     .replace(/background:/gi, '<strong>Background:</strong>');
-  
+
   return formatted;
 }
 
@@ -2691,15 +2734,15 @@ async function sendPracticeMessage() {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      
+
       const chunk = decoder.decode(value, { stream: true });
       const lines = chunk.split('\n');
-      
+
       for (const line of lines) {
         if (line.startsWith('data: ')) {
           try {
             const data = JSON.parse(line.slice(6));
-            
+
             if (data.type === 'chunk' && data.content) {
               // Add content as-is (API handles spacing correctly)
               fullText += data.content;
@@ -2707,9 +2750,7 @@ async function sendPracticeMessage() {
               contentSpan.innerHTML = formatPracticeResponse(fullText);
               container.scrollTop = container.scrollHeight;
             } else if (data.type === 'complete') {
-              fullText = data.content;
-              // Format the complete response with proper styling
-              contentSpan.innerHTML = formatPracticeResponse(fullText);
+              // Instead of re-rendering, just mark as complete and keep the streamed HTML
               messageDiv.classList.remove('streaming');
               container.scrollTop = container.scrollHeight;
               practiceMessages.push({ role: 'assistant', text: fullText, isResumeAware: true });
